@@ -17,7 +17,8 @@ import warnings
 warnings.filterwarnings('ignore')
 
 from audio_utils import AudioProcessor, FeatureExtractor, AudioAugmenter, audio_to_bytes
-from model import PhinCNNClassifier, TrainingCallback, ExperimentTracker, prepare_dataset
+from model import (PhinCNNClassifier, TrainingCallback, ExperimentTracker, prepare_dataset,
+                   HyperparameterTuner, CrossValidator, ModelVersionManager, ModelReportGenerator)
 
 st.set_page_config(
     page_title="PhinAudioTrainer",
@@ -57,6 +58,8 @@ st.markdown("""
 
 os.makedirs('experiments', exist_ok=True)
 os.makedirs('models', exist_ok=True)
+os.makedirs('checkpoints', exist_ok=True)
+os.makedirs('reports', exist_ok=True)
 
 def init_session_state():
     if 'audio_processor' not in st.session_state:
@@ -85,6 +88,12 @@ def init_session_state():
         st.session_state.X_test = None
     if 'y_test' not in st.session_state:
         st.session_state.y_test = None
+    if 'version_manager' not in st.session_state:
+        st.session_state.version_manager = ModelVersionManager()
+    if 'cv_results' not in st.session_state:
+        st.session_state.cv_results = None
+    if 'tuning_results' not in st.session_state:
+        st.session_state.tuning_results = None
 
 init_session_state()
 
@@ -1088,23 +1097,637 @@ def experiments_page():
     except Exception as e:
         st.warning(f"Could not load best experiment: {str(e)}")
 
+def hyperparameter_tuning_page():
+    st.markdown('<h2>Hyperparameter Tuning</h2>', unsafe_allow_html=True)
+    
+    is_valid, message = validate_dataset_for_training()
+    if not is_valid:
+        st.warning(message)
+        st.info("Please upload audio files in the 'Audio Upload' section first.")
+        return
+    
+    st.success(message)
+    stats = get_dataset_stats()
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Total Samples", stats['total'])
+    with col2:
+        st.metric("Classes", stats['classes'])
+    with col3:
+        if stats['feature_shape']:
+            st.metric("Feature Shape", f"{stats['feature_shape'][0]}x{stats['feature_shape'][1]}")
+    
+    st.markdown("### Grid Search Configuration")
+    st.info("Define the parameter ranges for grid search. All combinations will be tested.")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        model_types = st.multiselect(
+            "Model Architectures",
+            options=['cnn', 'crnn'],
+            default=['cnn', 'crnn']
+        )
+        
+        learning_rates = st.multiselect(
+            "Learning Rates",
+            options=[0.0001, 0.0005, 0.001, 0.005],
+            default=[0.001, 0.0005]
+        )
+    
+    with col2:
+        batch_sizes = st.multiselect(
+            "Batch Sizes",
+            options=[8, 16, 32, 64],
+            default=[16, 32]
+        )
+        
+        epochs_per_trial = st.slider("Epochs per Trial", 10, 50, 20)
+    
+    if not model_types or not learning_rates or not batch_sizes:
+        st.warning("Please select at least one option for each parameter.")
+        return
+    
+    param_grid = {
+        'model_type': model_types,
+        'learning_rate': learning_rates,
+        'batch_size': batch_sizes
+    }
+    
+    total_combinations = len(model_types) * len(learning_rates) * len(batch_sizes)
+    st.info(f"Total combinations to test: {total_combinations}")
+    
+    if st.button("Start Grid Search", type="primary"):
+        try:
+            X = np.array(st.session_state.dataset['features'], dtype=np.float32)
+            y = np.array(st.session_state.dataset['labels'], dtype=np.int32)
+            
+            if len(X.shape) == 3:
+                X = X[..., np.newaxis]
+            
+            X_train, X_val, X_test, y_train, y_val, y_test = prepare_dataset(
+                st.session_state.dataset['features'],
+                st.session_state.dataset['labels'],
+                test_size=0.2,
+                val_size=0.1
+            )
+            
+            tuner = HyperparameterTuner(
+                input_shape=X.shape[1:],
+                num_classes=len(st.session_state.dataset['class_names']),
+                class_names=st.session_state.dataset['class_names'].copy()
+            )
+            
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            
+            def progress_callback(i, total, params):
+                progress_bar.progress((i + 1) / total)
+                status_text.text(f"Trial {i+1}/{total}: {params}")
+            
+            with st.spinner("Running grid search..."):
+                results = tuner.run_grid_search(
+                    X_train, y_train,
+                    X_val, y_val,
+                    param_grid,
+                    epochs=epochs_per_trial,
+                    progress_callback=progress_callback
+                )
+            
+            st.session_state.tuning_results = results
+            
+            st.success(f"Grid search complete! Tested {len(results)} configurations.")
+            
+            st.markdown("### Results")
+            results_df = tuner.get_results_dataframe()
+            st.dataframe(results_df, use_container_width=True)
+            
+            st.markdown("### Best Configuration")
+            best = tuner.get_best_params()
+            if best:
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Best Model Type", best.get('model_type', 'N/A').upper())
+                with col2:
+                    st.metric("Best Learning Rate", best.get('learning_rate', 'N/A'))
+                with col3:
+                    st.metric("Best Batch Size", best.get('batch_size', 'N/A'))
+                
+                st.metric("Best Accuracy", f"{results[0]['accuracy']*100:.2f}%")
+            
+            fig = px.scatter(
+                results_df,
+                x='learning_rate',
+                y='accuracy',
+                color='model_type',
+                size='batch_size',
+                title='Hyperparameter Tuning Results'
+            )
+            st.plotly_chart(fig, use_container_width=True)
+            
+        except Exception as e:
+            st.error(f"Grid search error: {str(e)}")
+            import traceback
+            st.text(traceback.format_exc())
+
+def cross_validation_page():
+    st.markdown('<h2>K-Fold Cross-Validation</h2>', unsafe_allow_html=True)
+    
+    is_valid, message = validate_dataset_for_training()
+    if not is_valid:
+        st.warning(message)
+        st.info("Please upload audio files in the 'Audio Upload' section first.")
+        return
+    
+    st.success(message)
+    stats = get_dataset_stats()
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Total Samples", stats['total'])
+    with col2:
+        st.metric("Classes", stats['classes'])
+    with col3:
+        if stats['feature_shape']:
+            st.metric("Feature Shape", f"{stats['feature_shape'][0]}x{stats['feature_shape'][1]}")
+    
+    st.markdown("### Cross-Validation Configuration")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        n_folds = st.slider("Number of Folds", 3, 10, 5)
+        model_type = st.selectbox("Model Type", ['cnn', 'crnn'])
+    
+    with col2:
+        learning_rate = st.select_slider(
+            "Learning Rate",
+            options=[0.0001, 0.0005, 0.001, 0.005],
+            value=0.001
+        )
+        epochs = st.slider("Epochs per Fold", 10, 100, 30)
+        batch_size = st.selectbox("Batch Size", [8, 16, 32, 64], index=2)
+    
+    if st.button("Run Cross-Validation", type="primary"):
+        try:
+            X = np.array(st.session_state.dataset['features'], dtype=np.float32)
+            y = np.array(st.session_state.dataset['labels'], dtype=np.int32)
+            
+            if len(X.shape) == 3:
+                X = X[..., np.newaxis]
+            
+            model_config = {
+                'model_type': model_type,
+                'learning_rate': learning_rate,
+                'class_names': st.session_state.dataset['class_names'].copy()
+            }
+            
+            cv = CrossValidator(n_splits=n_folds)
+            
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            
+            def progress_callback(fold, total):
+                progress_bar.progress((fold + 1) / total)
+                status_text.text(f"Training fold {fold + 1}/{total}...")
+            
+            with st.spinner("Running cross-validation..."):
+                cv_results = cv.run_kfold(
+                    X, y,
+                    model_config,
+                    epochs=epochs,
+                    batch_size=batch_size,
+                    progress_callback=progress_callback
+                )
+            
+            st.session_state.cv_results = cv_results
+            
+            st.success("Cross-validation complete!")
+            
+            st.markdown("### Summary")
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric(
+                    "Mean Accuracy",
+                    f"{cv_results['mean_accuracy']*100:.2f}%",
+                    delta=f"+/- {cv_results['std_accuracy']*100:.2f}%"
+                )
+            with col2:
+                st.metric(
+                    "Mean F1 Score",
+                    f"{cv_results['mean_f1']:.4f}",
+                    delta=f"+/- {cv_results['std_f1']:.4f}"
+                )
+            with col3:
+                st.metric(
+                    "Mean Loss",
+                    f"{cv_results['mean_loss']:.4f}",
+                    delta=f"+/- {cv_results['std_loss']:.4f}"
+                )
+            
+            st.markdown("### Fold Results")
+            fold_data = []
+            for fr in cv_results['fold_results']:
+                fold_data.append({
+                    'Fold': fr['fold'],
+                    'Accuracy': f"{fr.get('accuracy', 0)*100:.2f}%",
+                    'F1 Score': f"{fr.get('f1_score', 0):.4f}",
+                    'Loss': f"{fr.get('loss', 0):.4f}",
+                    'Epochs': fr.get('epochs_trained', 0)
+                })
+            
+            fold_df = pd.DataFrame(fold_data)
+            st.dataframe(fold_df, use_container_width=True)
+            
+            fig = go.Figure()
+            fig.add_trace(go.Bar(
+                x=[f"Fold {fr['fold']}" for fr in cv_results['fold_results']],
+                y=[fr.get('accuracy', 0) for fr in cv_results['fold_results']],
+                name='Accuracy'
+            ))
+            fig.add_hline(y=cv_results['mean_accuracy'], line_dash="dash", 
+                         annotation_text=f"Mean: {cv_results['mean_accuracy']*100:.2f}%")
+            fig.update_layout(title="Accuracy per Fold", yaxis_title="Accuracy")
+            st.plotly_chart(fig, use_container_width=True)
+            
+        except Exception as e:
+            st.error(f"Cross-validation error: {str(e)}")
+            import traceback
+            st.text(traceback.format_exc())
+
+def model_versions_page():
+    st.markdown('<h2>Model Versioning</h2>', unsafe_allow_html=True)
+    
+    versions = st.session_state.version_manager.list_versions()
+    
+    tab1, tab2, tab3 = st.tabs(["Saved Versions", "Save New Version", "Checkpoints"])
+    
+    with tab1:
+        if not versions:
+            st.info("No model versions saved yet. Train a model and save it from the Evaluation page.")
+        else:
+            st.markdown(f"### {len(versions)} Model Versions")
+            
+            version_data = []
+            for v in versions:
+                version_data.append({
+                    'Version': v['version'],
+                    'Name': v['name'],
+                    'Type': v.get('model_type', 'N/A').upper(),
+                    'Accuracy': f"{v['results'].get('accuracy', 0)*100:.2f}%" if v.get('results') else 'N/A',
+                    'F1 Score': f"{v['results'].get('f1_score', 0):.4f}" if v.get('results') else 'N/A',
+                    'Created': v.get('created_at', '')[:19]
+                })
+            
+            version_df = pd.DataFrame(version_data)
+            st.dataframe(version_df, use_container_width=True)
+            
+            best = st.session_state.version_manager.get_best_version()
+            if best:
+                st.markdown("### Best Model")
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Version", best['name'])
+                with col2:
+                    st.metric("Accuracy", f"{best['results'].get('accuracy', 0)*100:.2f}%")
+                with col3:
+                    st.metric("Type", best.get('model_type', 'N/A').upper())
+            
+            st.markdown("### Load Model Version")
+            version_to_load = st.selectbox(
+                "Select Version to Load",
+                options=[v['version'] for v in versions],
+                format_func=lambda x: f"v{x} - {next((v['name'] for v in versions if v['version'] == x), 'Unknown')}"
+            )
+            
+            if st.button("Load Selected Version"):
+                try:
+                    loaded_model = st.session_state.version_manager.load_version(version_to_load)
+                    if loaded_model:
+                        st.session_state.model = loaded_model
+                        st.success(f"Loaded model version {version_to_load}")
+                    else:
+                        st.error("Could not load model version")
+                except Exception as e:
+                    st.error(f"Error loading model: {str(e)}")
+    
+    with tab2:
+        if st.session_state.model is None:
+            st.warning("No trained model available. Train a model first.")
+        else:
+            st.markdown("### Save Current Model as New Version")
+            
+            version_name = st.text_input(
+                "Version Name",
+                value=f"v{st.session_state.version_manager.versions['next_version']}"
+            )
+            
+            if st.button("Save Version"):
+                try:
+                    config = {
+                        'model_type': st.session_state.model.model_type,
+                        'input_shape': list(st.session_state.model.input_shape) if st.session_state.model.input_shape else None,
+                        'class_names': st.session_state.model.class_names
+                    }
+                    
+                    results = st.session_state.evaluation_results or {
+                        'accuracy': 0, 'f1_score': 0, 'loss': 0
+                    }
+                    
+                    path = st.session_state.version_manager.save_version(
+                        st.session_state.model,
+                        config,
+                        results,
+                        name=version_name
+                    )
+                    st.success(f"Model saved as version: {version_name}")
+                    st.info(f"Path: {path}")
+                except Exception as e:
+                    st.error(f"Error saving version: {str(e)}")
+    
+    with tab3:
+        checkpoints = st.session_state.version_manager.list_checkpoints()
+        
+        if not checkpoints:
+            st.info("No checkpoints saved yet.")
+        else:
+            st.markdown(f"### {len(checkpoints)} Checkpoints")
+            
+            checkpoint_data = []
+            for cp in checkpoints:
+                checkpoint_data.append({
+                    'Epoch': cp.get('epoch', 'N/A'),
+                    'Accuracy': f"{cp['metrics'].get('accuracy', 0)*100:.2f}%" if cp.get('metrics') else 'N/A',
+                    'Loss': f"{cp['metrics'].get('loss', 0):.4f}" if cp.get('metrics') else 'N/A',
+                    'Created': cp.get('created_at', '')[:19]
+                })
+            
+            checkpoint_df = pd.DataFrame(checkpoint_data)
+            st.dataframe(checkpoint_df, use_container_width=True)
+
+def batch_processing_page():
+    st.markdown('<h2>Batch Processing (Google Drive)</h2>', unsafe_allow_html=True)
+    
+    try:
+        from gdrive_utils import is_gdrive_connected, get_gdrive_client
+        
+        if not is_gdrive_connected():
+            st.warning("Google Drive not connected. Please connect via Replit integrations.")
+            return
+        
+        st.success("Google Drive connected")
+        
+        st.markdown("### Batch Import from Folder")
+        
+        if st.button("List Google Drive Folders"):
+            try:
+                client = get_gdrive_client()
+                folders = client.list_folders()
+                st.session_state.gdrive_folders = folders
+                st.info(f"Found {len(folders)} folders")
+            except Exception as e:
+                st.error(f"Error listing folders: {str(e)}")
+        
+        if 'gdrive_folders' in st.session_state and st.session_state.gdrive_folders:
+            folder_names = {f['id']: f['name'] for f in st.session_state.gdrive_folders}
+            
+            selected_folder_id = st.selectbox(
+                "Select Folder",
+                options=list(folder_names.keys()),
+                format_func=lambda x: folder_names.get(x, 'Unknown')
+            )
+            
+            class_name = st.text_input(
+                "Class Name for all files in folder",
+                placeholder="e.g., lai_yai"
+            )
+            
+            if selected_folder_id and class_name and st.button("Import All Audio Files from Folder"):
+                try:
+                    client = get_gdrive_client()
+                    audio_files = client.list_audio_files(folder_id=selected_folder_id)
+                    
+                    if not audio_files:
+                        st.warning("No audio files found in selected folder")
+                        return
+                    
+                    st.info(f"Found {len(audio_files)} audio files. Starting batch import...")
+                    
+                    progress = st.progress(0)
+                    status = st.empty()
+                    success_count = 0
+                    error_count = 0
+                    
+                    for i, file_info in enumerate(audio_files):
+                        status.text(f"Processing {file_info['name']}...")
+                        
+                        try:
+                            file_bytes = client.download_file(file_info['id'])
+                            file_format = file_info['name'].split('.')[-1]
+                            
+                            y, sr = st.session_state.audio_processor.load_audio(
+                                file_bytes=file_bytes,
+                                file_format=file_format
+                            )
+                            
+                            validation = st.session_state.audio_processor.validate_audio(y)
+                            
+                            if validation['is_valid']:
+                                y = st.session_state.audio_processor.normalize_audio(y)
+                                y = st.session_state.audio_processor.trim_silence(y)
+                                
+                                features = st.session_state.feature_extractor.prepare_cnn_input(
+                                    y, feature_type='melspectrogram'
+                                )
+                                
+                                add_to_dataset(features, class_name, file_info['name'])
+                                success_count += 1
+                            else:
+                                error_count += 1
+                        except Exception as e:
+                            error_count += 1
+                        
+                        progress.progress((i + 1) / len(audio_files))
+                    
+                    status.text("Batch import complete!")
+                    st.success(f"Successfully imported {success_count} files. {error_count} files skipped due to errors.")
+                    
+                except Exception as e:
+                    st.error(f"Batch import error: {str(e)}")
+        
+        st.markdown("---")
+        st.markdown("### Current Dataset")
+        stats = get_dataset_stats()
+        if stats['total'] > 0:
+            col1, col2 = st.columns(2)
+            with col1:
+                st.metric("Total Samples", stats['total'])
+            with col2:
+                st.metric("Classes", stats['classes'])
+            
+            fig = px.bar(
+                x=list(stats['per_class'].keys()),
+                y=list(stats['per_class'].values()),
+                labels={'x': 'Class', 'y': 'Count'},
+                title='Samples per Class'
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("No samples in dataset yet.")
+            
+    except ImportError:
+        st.warning("Google Drive integration module not available.")
+    except Exception as e:
+        st.error(f"Error: {str(e)}")
+
+def reports_page():
+    st.markdown('<h2>Model Reports</h2>', unsafe_allow_html=True)
+    
+    if st.session_state.model is None or st.session_state.evaluation_results is None:
+        st.warning("No trained model or evaluation results available. Please train and evaluate a model first.")
+        return
+    
+    st.markdown("### Generate Comprehensive Report")
+    
+    report_name = st.text_input(
+        "Report Name",
+        value=f"phin_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    )
+    
+    include_cv = st.checkbox(
+        "Include Cross-Validation Results",
+        value=st.session_state.cv_results is not None,
+        disabled=st.session_state.cv_results is None
+    )
+    
+    if st.button("Generate Report", type="primary"):
+        try:
+            report_gen = ModelReportGenerator()
+            
+            cv_results = st.session_state.cv_results if include_cv else None
+            
+            report = report_gen.generate_report(
+                model=st.session_state.model,
+                results=st.session_state.evaluation_results,
+                history=st.session_state.training_history or {},
+                config={
+                    'model_type': st.session_state.model.model_type,
+                    'class_names': st.session_state.model.class_names,
+                    'input_shape': list(st.session_state.model.input_shape) if st.session_state.model.input_shape else None
+                },
+                cv_results=cv_results
+            )
+            
+            st.success("Report generated successfully!")
+            
+            st.markdown("### Report Preview")
+            
+            st.markdown("#### Model Information")
+            model_info = report.get('model_info', {})
+            col1, col2 = st.columns(2)
+            with col1:
+                st.write(f"**Architecture:** {model_info.get('type', 'N/A').upper()}")
+                st.write(f"**Input Shape:** {model_info.get('input_shape', 'N/A')}")
+            with col2:
+                st.write(f"**Classes:** {model_info.get('num_classes', 'N/A')}")
+                st.write(f"**Class Names:** {', '.join(model_info.get('class_names', []))}")
+            
+            st.markdown("#### Performance Metrics")
+            perf = report.get('performance', {})
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Accuracy", f"{perf.get('accuracy', 0)*100:.2f}%")
+            with col2:
+                st.metric("F1 Score", f"{perf.get('f1_score', 0):.4f}")
+            with col3:
+                st.metric("Loss", f"{perf.get('loss', 0):.4f}")
+            
+            if 'cross_validation' in report:
+                st.markdown("#### Cross-Validation Results")
+                cv = report['cross_validation']
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.write(f"**Folds:** {cv.get('n_folds', 'N/A')}")
+                    st.write(f"**Mean Accuracy:** {cv.get('mean_accuracy', 0)*100:.2f}% (+/- {cv.get('std_accuracy', 0)*100:.2f}%)")
+                with col2:
+                    st.write(f"**Mean F1:** {cv.get('mean_f1', 0):.4f} (+/- {cv.get('std_f1', 0):.4f})")
+            
+            st.markdown("#### Recommendations")
+            for rec in report.get('recommendations', []):
+                st.info(rec)
+            
+            st.markdown("### Export Report")
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                json_path = f"reports/{report_name}.json"
+                report_gen.export_json(json_path)
+                
+                with open(json_path, 'r') as f:
+                    json_content = f.read()
+                
+                st.download_button(
+                    label="Download JSON Report",
+                    data=json_content,
+                    file_name=f"{report_name}.json",
+                    mime="application/json"
+                )
+            
+            with col2:
+                md_path = f"reports/{report_name}.md"
+                report_gen.export_markdown(md_path)
+                
+                with open(md_path, 'r') as f:
+                    md_content = f.read()
+                
+                st.download_button(
+                    label="Download Markdown Report",
+                    data=md_content,
+                    file_name=f"{report_name}.md",
+                    mime="text/markdown"
+                )
+            
+            st.info(f"Reports saved to: {json_path} and {md_path}")
+            
+        except Exception as e:
+            st.error(f"Error generating report: {str(e)}")
+            import traceback
+            st.text(traceback.format_exc())
+
 def main():
     st.sidebar.markdown('<div class="main-header">PhinAudioTrainer</div>', unsafe_allow_html=True)
     st.sidebar.markdown('<div class="sub-header">Isan Phin Sound Classification</div>', unsafe_allow_html=True)
     
     st.sidebar.markdown("---")
     
-    pages = {
+    st.sidebar.markdown("#### Data")
+    data_pages = {
         "Audio Upload": audio_upload_page,
         "Preprocessing": preprocessing_page,
         "Feature Extraction": feature_extraction_page,
         "Data Augmentation": augmentation_page,
-        "Model Training": training_page,
-        "Evaluation": evaluation_page,
-        "Experiments": experiments_page
+        "Batch Processing": batch_processing_page,
     }
     
-    selection = st.sidebar.radio("Navigation", list(pages.keys()))
+    st.sidebar.markdown("#### Training")
+    training_pages = {
+        "Model Training": training_page,
+        "Hyperparameter Tuning": hyperparameter_tuning_page,
+        "Cross-Validation": cross_validation_page,
+    }
+    
+    st.sidebar.markdown("#### Results")
+    result_pages = {
+        "Evaluation": evaluation_page,
+        "Experiments": experiments_page,
+        "Model Versions": model_versions_page,
+        "Reports": reports_page,
+    }
+    
+    all_pages = {**data_pages, **training_pages, **result_pages}
+    
+    selection = st.sidebar.radio("Navigation", list(all_pages.keys()), label_visibility="collapsed")
     
     st.sidebar.markdown("---")
     st.sidebar.markdown("### Quick Stats")
@@ -1121,7 +1744,7 @@ def main():
     else:
         st.sidebar.info("Model: Not trained")
     
-    pages[selection]()
+    all_pages[selection]()
 
 if __name__ == "__main__":
     main()
